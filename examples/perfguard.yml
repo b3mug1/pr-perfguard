@@ -1,0 +1,19 @@
+service:
+  command: "uvicorn app.main:app --host 127.0.0.1 --port 8000"
+  healthcheck_url: "http://127.0.0.1:8000/health"
+  startup_timeout_seconds: 30
+
+load:
+  url: "http://127.0.0.1:8000/api/items"
+  method: "GET"
+  concurrency: 25
+  duration_seconds: 15
+  warmup_seconds: 3
+  request_timeout_seconds: 10
+
+thresholds:
+  max_p95_regression_pct: 15.0
+  max_p99_regression_pct: 25.0
+  max_rps_drop_pct: 10.0
+  max_error_rate_pct: 1.0
+  max_memory_growth_pct: 20.0

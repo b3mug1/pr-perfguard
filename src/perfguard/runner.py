@@ -1,0 +1,235 @@
+"""Service lifecycle manager, memory sampler, and async HTTP load runner."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import signal
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+import httpx
+
+from perfguard.config import PerfGuardConfig
+from perfguard.metrics import RunReport, build_report
+
+
+def _read_process_tree_rss_mb(pid: int) -> float | None:
+    """Measure RSS memory (MB) of a process and its children."""
+    try:
+        import psutil
+
+        proc = psutil.Process(pid)
+        total_bytes = proc.memory_info().rss
+        for child in proc.children(recursive=True):
+            try:
+                total_bytes += child.memory_info().rss
+            except psutil.NoSuchProcess:
+                continue
+        return total_bytes / (1024 * 1024)
+    except ImportError:
+        pass
+    except Exception:
+        return None
+
+    # Linux /proc fallback when psutil is not installed
+    status_path = Path(f"/proc/{pid}/status")
+    if status_path.exists():
+        for line in status_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("VmRSS:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    return int(parts[1]) / 1024.0
+    return None
+
+
+class _MemorySampler:
+    """Background thread that tracks peak RSS memory of a running PID."""
+
+    def __init__(self, pid: int, interval_seconds: float = 0.25) -> None:
+        self._pid = pid
+        self._interval = interval_seconds
+        self._stop_event = threading.Event()
+        self.peak_mb: float | None = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> float | None:
+        self._stop_event.set()
+        self._thread.join(timeout=2.0)
+        return self.peak_mb
+
+    def _run(self) -> None:
+        while not self._stop_event.is_set():
+            rss = _read_process_tree_rss_mb(self._pid)
+            if rss is not None:
+                if self.peak_mb is None or rss > self.peak_mb:
+                    self.peak_mb = rss
+            self._stop_event.wait(self._interval)
+
+
+def _wait_for_healthcheck(url: str, timeout_seconds: float, proc: subprocess.Popen) -> None:
+    """Poll healthcheck URL until a 2xx/3xx response or timeout."""
+    deadline = time.monotonic() + timeout_seconds
+    last_error: str | None = None
+
+    with httpx.Client(timeout=2.0) as client:
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError(
+                    f"Target service exited prematurely with code {proc.returncode}"
+                )
+            try:
+                resp = client.get(url)
+                if 200 <= resp.status_code < 400:
+                    return
+                last_error = f"HTTP {resp.status_code}"
+            except httpx.RequestError as exc:
+                last_error = str(exc)
+            time.sleep(0.25)
+
+    raise TimeoutError(
+        f"Service healthcheck at {url} did not pass within {timeout_seconds}s "
+        f"(last error: {last_error})"
+    )
+
+
+def _terminate_process_tree(proc: subprocess.Popen) -> None:
+    """Gracefully stop the spawned service process and any children."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                check=False,
+            )
+        else:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            proc.wait(timeout=5.0)
+    except Exception:
+        proc.kill()
+
+
+async def _execute_load_phase(
+    client: httpx.AsyncClient,
+    *,
+    url: str,
+    method: str,
+    headers: dict[str, str],
+    body: str | None,
+    concurrency: int,
+    duration_seconds: float,
+    record_metrics: bool,
+) -> tuple[list[float], int, float]:
+    """Run concurrent HTTP requests for duration_seconds."""
+    latencies_ms: list[float] = []
+    failed_requests = 0
+    stop_at = time.monotonic() + duration_seconds
+    started_at = time.monotonic()
+
+    async def worker() -> None:
+        nonlocal failed_requests
+        while time.monotonic() < stop_at:
+            t0 = time.perf_counter()
+            try:
+                resp = await client.request(
+                    method=method,
+                    url=url,
+                    headers=headers or None,
+                    content=body.encode("utf-8") if body is not None else None,
+                )
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                if record_metrics:
+                    if resp.status_code >= 500:
+                        failed_requests += 1
+                    else:
+                        latencies_ms.append(elapsed_ms)
+            except httpx.RequestError:
+                if record_metrics:
+                    failed_requests += 1
+
+    await asyncio.gather(*(worker() for _ in range(max(1, concurrency))))
+    total_elapsed = time.monotonic() - started_at
+    return latencies_ms, failed_requests, total_elapsed
+
+
+async def _run_async_load(config: PerfGuardConfig) -> tuple[list[float], int, float]:
+    load = config.load
+    limits = httpx.Limits(
+        max_connections=max(load.concurrency * 2, 100),
+        max_keepalive_connections=max(load.concurrency, 20),
+    )
+    timeout = httpx.Timeout(load.request_timeout_seconds)
+
+    async with httpx.AsyncClient(limits=limits, timeout=timeout) as client:
+        if load.warmup_seconds > 0:
+            await _execute_load_phase(
+                client,
+                url=load.url,
+                method=load.method,
+                headers=load.headers,
+                body=load.body,
+                concurrency=load.concurrency,
+                duration_seconds=load.warmup_seconds,
+                record_metrics=False,
+            )
+
+        return await _execute_load_phase(
+            client,
+            url=load.url,
+            method=load.method,
+            headers=load.headers,
+            body=load.body,
+            concurrency=load.concurrency,
+            duration_seconds=load.duration_seconds,
+            record_metrics=True,
+        )
+
+
+def run_benchmark(config: PerfGuardConfig) -> RunReport:
+    """Start service (if configured), execute load test, and return a RunReport."""
+    proc: subprocess.Popen | None = None
+    sampler: _MemorySampler | None = None
+    peak_memory_mb: float | None = None
+
+    try:
+        if config.service.command:
+            popen_kwargs: dict = {
+                "shell": True,
+                "cwd": config.service.cwd or None,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.PIPE,
+            }
+            if os.name != "nt":
+                popen_kwargs["start_new_session"] = True
+
+            proc = subprocess.Popen(config.service.command, **popen_kwargs)
+            sampler = _MemorySampler(proc.pid)
+            sampler.start()
+
+            health_url = config.service.healthcheck_url or config.load.url
+            _wait_for_healthcheck(
+                health_url, config.service.startup_timeout_seconds, proc
+            )
+
+        latencies_ms, failed_requests, elapsed = asyncio.run(_run_async_load(config))
+    finally:
+        if sampler is not None:
+            peak_memory_mb = sampler.stop()
+        if proc is not None:
+            _terminate_process_tree(proc)
+
+    return build_report(
+        target_url=config.load.url,
+        concurrency=config.load.concurrency,
+        elapsed_seconds=elapsed,
+        latencies_ms=latencies_ms,
+        failed_requests=failed_requests,
+        peak_memory_mb=peak_memory_mb,
+    )

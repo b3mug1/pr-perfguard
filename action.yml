@@ -1,0 +1,57 @@
+name: "PR-PerfGuard"
+description: "Run automated API load tests on Pull Requests, compare against main baseline, and post a Markdown diff report."
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  config:
+    description: "Path to perfguard.yml configuration file"
+    required: false
+    default: "perfguard.yml"
+  baseline:
+    description: "Path to baseline JSON report (from main)"
+    required: false
+    default: ".perfguard/baseline.json"
+  output:
+    description: "Path to write current PR JSON report"
+    required: false
+    default: ".perfguard/current.json"
+  markdown-out:
+    description: "Path to write Markdown diff report"
+    required: false
+    default: ".perfguard/report.md"
+  pr-number:
+    description: "Pull Request number to post/update sticky comment"
+    required: false
+    default: ""
+  python-version:
+    description: "Python version to use"
+    required: false
+    default: "3.12"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install PR-PerfGuard
+      shell: bash
+      run: pip install "${{ github.action_path }}"
+
+    - name: Run PR-PerfGuard Check
+      shell: bash
+      run: |
+        ARGS=(
+          --config "${{ inputs.config }}"
+          --baseline "${{ inputs.baseline }}"
+          --out "${{ inputs.output }}"
+          --markdown-out "${{ inputs.markdown-out }}"
+        )
+        if [ -n "${{ inputs.pr-number }}" ]; then
+          ARGS+=(--pr-number "${{ inputs.pr-number }}")
+        fi
+        perfguard check "${ARGS[@]}"

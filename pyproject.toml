@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pr-perfguard"
+version = "0.1.0"
+description = "CLI and GitHub Action for automated API performance regression testing in Pull Requests."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Bekzat", email = "intelect23235@gmail.com" }]
+keywords = ["benchmark", "load-testing", "ci", "github-action", "performance", "regression"]
+dependencies = [
+    "httpx>=0.27.0",
+    "psutil>=6.0.0",
+    "PyYAML>=6.0.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.6.0",
+]
+
+[project.scripts]
+perfguard = "perfguard.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
