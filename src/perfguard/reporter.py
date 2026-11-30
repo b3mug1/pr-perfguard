@@ -37,8 +37,10 @@ def render_markdown(result: ComparisonResult) -> str:
         f"## 🛡️ PR-PerfGuard Report — {verdict}",
         "",
         f"- **Target:** `{result.current.target_url}`",
-        f"- **Load:** `{result.current.concurrency}` concurrent workers × `{result.current.duration_seconds}s` "
-        f"(`{result.current.total_requests}` requests)",
+        (
+            f"- **Load:** `{result.current.concurrency}` concurrent workers × "
+            f"`{result.current.duration_seconds}s` (`{result.current.total_requests}` requests)"
+        ),
         "",
         "| Metric | Baseline (`main`) | PR | Delta | Threshold | Status |",
         "| :--- | ---: | ---: | ---: | :--- | :---: |",
@@ -94,12 +96,20 @@ def post_pr_comment(
     comments_url = f"{api_base}/repos/{gh_repo}/issues/{pr_number}/comments"
     with httpx.Client(timeout=10.0, headers=headers) as client:
         existing_id: int | None = None
-        resp = client.get(comments_url, params={"per_page": 100})
-        resp.raise_for_status()
-        for comment in resp.json():
-            if STICKY_MARKER in (comment.get("body") or ""):
-                existing_id = comment["id"]
+        page = 1
+        while True:
+            resp = client.get(comments_url, params={"per_page": 100, "page": page})
+            resp.raise_for_status()
+            comments = resp.json()
+            if not comments:
                 break
+            for comment in comments:
+                if STICKY_MARKER in (comment.get("body") or ""):
+                    existing_id = comment["id"]
+                    break
+            if existing_id is not None or len(comments) < 100:
+                break
+            page += 1
 
         if existing_id is not None:
             patch_url = f"{api_base}/repos/{gh_repo}/issues/comments/{existing_id}"

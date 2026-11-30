@@ -14,6 +14,7 @@ from perfguard.config import (
     ThresholdConfig,
     default_config_yaml,
     load_config,
+    validate_config,
 )
 from perfguard.metrics import compare_reports, load_report, save_report
 from perfguard.reporter import post_pr_comment, render_markdown, render_single_run_summary
@@ -42,7 +43,15 @@ def _build_config_from_args(args: argparse.Namespace) -> PerfGuardConfig:
         cfg.load.duration_seconds = args.duration
     if getattr(args, "warmup", None) is not None:
         cfg.load.warmup_seconds = args.warmup
+    validate_config(cfg)
     return cfg
+
+
+def _write_text_file(path: str | Path, content: str) -> Path:
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(content, encoding="utf-8")
+    return out
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
@@ -50,7 +59,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
     if target.exists() and not args.force:
         print(f"Error: {target} already exists (use --force to overwrite)", file=sys.stderr)
         return 2
-    target.write_text(default_config_yaml(), encoding="utf-8")
+    _write_text_file(target, default_config_yaml())
     print(f"Created {target}")
     return 0
 
@@ -77,7 +86,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     md = render_markdown(result)
 
     if args.markdown_out:
-        Path(args.markdown_out).write_text(md, encoding="utf-8")
+        _write_text_file(args.markdown_out, md)
     print(md)
 
     if args.pr_number:
@@ -103,7 +112,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
     md = render_markdown(result)
 
     if args.markdown_out:
-        Path(args.markdown_out).write_text(md, encoding="utf-8")
+        _write_text_file(args.markdown_out, md)
     print(md)
 
     if args.pr_number:
@@ -164,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         print(f"perfguard error: {exc}", file=sys.stderr)
         return 2
 

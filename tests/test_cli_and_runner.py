@@ -8,6 +8,8 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import pytest
+
 from perfguard.cli import main
 from perfguard.config import LoadConfig, PerfGuardConfig, ServiceConfig, ThresholdConfig
 from perfguard.metrics import load_report, save_report
@@ -15,7 +17,7 @@ from perfguard.runner import run_benchmark
 
 
 class _OkHandler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:  # noqa: N802
+    def do_GET(self) -> None:
         body = b'{"status":"ok"}'
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -23,7 +25,7 @@ class _OkHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+    def log_message(self, format: str, *args: object) -> None:
         return
 
 
@@ -121,7 +123,7 @@ def test_cli_init_and_compare_exit_codes(tmp_path: Path) -> None:
         bad_json = tmp_path / "current_bad.json"
         save_report(bad_report, bad_json)
 
-        md_out = tmp_path / "report.md"
+        md_out = tmp_path / "nested" / "dir" / "report.md"
         rc_fail = main(
             [
                 "compare",
@@ -138,3 +140,68 @@ def test_cli_init_and_compare_exit_codes(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+class _NotFoundHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+
+def test_runner_treats_4xx_as_failure_unless_expected() -> None:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _NotFoundHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        default_cfg = PerfGuardConfig(
+            load=LoadConfig(
+                url=f"http://127.0.0.1:{port}/missing",
+                concurrency=2,
+                duration_seconds=0.3,
+                warmup_seconds=0.0,
+            ),
+        )
+        report_fail = run_benchmark(default_cfg)
+        assert report_fail.total_requests > 0
+        assert report_fail.failed_requests == report_fail.total_requests
+
+        allowed_cfg = PerfGuardConfig(
+            load=LoadConfig(
+                url=f"http://127.0.0.1:{port}/missing",
+                concurrency=2,
+                duration_seconds=0.3,
+                warmup_seconds=0.0,
+                expected_statuses=[404],
+            ),
+        )
+        report_ok = run_benchmark(allowed_cfg)
+        assert report_ok.total_requests > 0
+        assert report_ok.failed_requests == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_runner_reports_stderr_on_premature_service_exit() -> None:
+    crash_cmd = f'"{sys.executable}" -c "import sys; sys.stderr.write(\'boom on startup\\n\'); sys.exit(3)"'
+    cfg = PerfGuardConfig(
+        service=ServiceConfig(
+            command=crash_cmd,
+            healthcheck_url="http://127.0.0.1:18999/health",
+            startup_timeout_seconds=5.0,
+        ),
+        load=LoadConfig(
+            url="http://127.0.0.1:18999/health",
+            concurrency=1,
+            duration_seconds=0.2,
+            warmup_seconds=0.0,
+        ),
+    )
+    with pytest.raises(RuntimeError, match="boom on startup"):
+        run_benchmark(cfg)

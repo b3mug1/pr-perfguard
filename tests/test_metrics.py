@@ -49,7 +49,7 @@ def test_build_and_roundtrip_report(tmp_path: Path) -> None:
     assert loaded.peak_memory_mb == 64.25
 
 
-def _sample_report(**overrides: float | int | str | None) -> RunReport:
+def _sample_report(**overrides: float | str | None) -> RunReport:
     base = RunReport(
         target_url="http://127.0.0.1:8000/api",
         concurrency=10,
