@@ -26,12 +26,11 @@ PR-PerfGuard поднимает ваш сервис прямо в CI, прогр
 
 ## Установка и быстрый старт
 
-Из GitHub (без публикации в PyPI):
 ```bash
-pip install git+https://github.com/b3mug1/pr-perfguard.git
+pip install pr-perfguard
 ```
 
-Или локально для разработки:
+Для локальной разработки:
 ```bash
 pip install -e ".[dev]"
 ```
@@ -94,7 +93,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install git+https://github.com/b3mug1/pr-perfguard.git
+      - run: pip install pr-perfguard
       - run: perfguard run --config perfguard.yml --out .perfguard/baseline.json
       - uses: actions/cache/save@v4
         with:
