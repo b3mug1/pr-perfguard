@@ -49,9 +49,22 @@ perfguard check --config perfguard.yml --baseline .perfguard/baseline.json --out
 
 Также можно запускать без `perfguard.yml` — напрямую через флаги:
 ```bash
-perfguard run --url http://127.0.0.1:8000/health --concurrency 20 --duration 10 --out baseline.json
+perfguard run --url http://127.0.0.1:8000/health --concurrency 20 --duration 10 --repeats 3 --out baseline.json
 perfguard compare baseline.json current.json
 ```
+
+---
+
+## Продвинутая конфигурация (`perfguard.yml`)
+
+- **Мульти-эндпоинтовые сценарии (`load.endpoints`)**: задавайте несколько маршрутов с весами (`weight`), разными HTTP-методами, заголовками, телом запроса и ожидаемыми статус-кодами (`expected_statuses`, по умолчанию `200..399`).
+- **Переменные окружения**: в `url`, `headers` и `body` поддерживается подстановка `${VAR_NAME}` из `os.environ`.
+- **Защита от шума CI**:
+  - `load.repeats` (или `--repeats N`) — прогоняет N замеров после прогрева и берёт медиану по каждой метрике.
+  - `thresholds.min_p95_delta_ms` / `min_p99_delta_ms` — минимальный абсолютный порог прироста задержки в миллисекундах, чтобы микроскопические колебания не давали ложный `FAIL`.
+- **Строгая валидация**: опечатки в ключах и неверные значения в `perfguard.yml` сразу приводят к понятной ошибке при старте.
+
+Полный пример смотрите в [examples/perfguard.yml](examples/perfguard.yml).
 
 ---
 
@@ -60,19 +73,43 @@ perfguard compare baseline.json current.json
 ```yaml
 name: Performance Guard
 on:
+  push:
+    branches: [main]
   pull_request:
     branches: [main]
 
 jobs:
+  baseline:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pr-perfguard
+      - run: perfguard run --config perfguard.yml --out .perfguard/baseline.json
+      - uses: actions/cache/save@v4
+        with:
+          path: .perfguard/baseline.json
+          key: perfguard-baseline-${{ github.sha }}
+
   perfguard:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write
     steps:
       - uses: actions/checkout@v4
 
-      # Загрузите baseline.json из артефакта main (или сохранённого кэша)
-      - uses: b3mug1/pr-perfguard@v1
+      - uses: actions/cache/restore@v4
+        with:
+          path: .perfguard/baseline.json
+          key: perfguard-baseline-${{ github.event.pull_request.base.sha }}
+          restore-keys: perfguard-baseline-
+
+      - id: guard
+        uses: b3mug1/pr-perfguard@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -81,10 +118,13 @@ jobs:
           pr-number: ${{ github.event.pull_request.number }}
 ```
 
+Action также выставляет outputs `passed` (`"true"` / `"false"`) и `report-path` (путь к сгенерированному Markdown-отчёту).
+
 ---
 
 ## Разработка и тесты
 
 ```bash
+ruff check src tests
 pytest -v
 ```

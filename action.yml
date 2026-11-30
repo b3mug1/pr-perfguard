@@ -30,6 +30,14 @@ inputs:
     required: false
     default: "3.12"
 
+outputs:
+  passed:
+    description: "Whether the performance check passed ('true' or 'false')"
+    value: ${{ steps.perfguard_run.outputs.passed }}
+  report-path:
+    description: "Path to the generated Markdown diff report"
+    value: ${{ steps.perfguard_run.outputs.report-path }}
+
 runs:
   using: "composite"
   steps:
@@ -43,6 +51,7 @@ runs:
       run: pip install "${{ github.action_path }}"
 
     - name: Run PR-PerfGuard Check
+      id: perfguard_run
       shell: bash
       run: |
         ARGS=(
@@ -54,4 +63,14 @@ runs:
         if [ -n "${{ inputs.pr-number }}" ]; then
           ARGS+=(--pr-number "${{ inputs.pr-number }}")
         fi
+        set +e
         perfguard check "${ARGS[@]}"
+        EXIT_CODE=$?
+        set -e
+        if [ "$EXIT_CODE" -eq 0 ]; then
+          echo "passed=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "passed=false" >> "$GITHUB_OUTPUT"
+        fi
+        echo "report-path=${{ inputs.markdown-out }}" >> "$GITHUB_OUTPUT"
+        exit "$EXIT_CODE"

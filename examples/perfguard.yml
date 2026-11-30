@@ -4,12 +4,26 @@ service:
   startup_timeout_seconds: 30
 
 load:
-  url: "http://127.0.0.1:8000/api/items"
-  method: "GET"
   concurrency: 25
   duration_seconds: 15
   warmup_seconds: 3
   request_timeout_seconds: 10
+  repeats: 3
+  endpoints:
+    - name: list_items
+      url: "http://127.0.0.1:8000/api/items"
+      method: "GET"
+      weight: 3.0
+      expected_statuses: [200]
+    - name: create_item
+      url: "http://127.0.0.1:8000/api/items"
+      method: "POST"
+      headers:
+        Content-Type: "application/json"
+        Authorization: "Bearer ${API_TOKEN}"
+      body: '{"name": "benchmark-item"}'
+      weight: 1.0
+      expected_statuses: [201]
 
 thresholds:
   max_p95_regression_pct: 15.0
@@ -17,3 +31,5 @@ thresholds:
   max_rps_drop_pct: 10.0
   max_error_rate_pct: 1.0
   max_memory_growth_pct: 20.0
+  min_p95_delta_ms: 2.0
+  min_p99_delta_ms: 5.0
