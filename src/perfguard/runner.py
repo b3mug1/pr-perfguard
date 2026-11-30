@@ -5,18 +5,21 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import random
+import re
 import signal
 import subprocess
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
 import httpx
 
-from perfguard.config import PerfGuardConfig, validate_config
-from perfguard.metrics import RunReport, build_report
+from perfguard.config import LoadConfig, PerfGuardConfig, validate_config
+from perfguard.metrics import RunReport, aggregate_reports, build_report
 
 
 def _read_process_tree_rss_mb(pid: int) -> float | None:
@@ -154,6 +157,52 @@ def _terminate_process_tree(proc: subprocess.Popen) -> None:
         proc.kill()
 
 
+_ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _expand_env(value: str) -> str:
+    return _ENV_PATTERN.sub(lambda m: os.environ.get(m.group(1), m.group(0)), value)
+
+
+@dataclass(slots=True)
+class _ResolvedTarget:
+    url: str
+    method: str
+    headers: dict[str, str]
+    body_bytes: bytes | None
+    weight: float
+    expected_statuses: set[int] | None
+
+
+def _resolve_targets(load: LoadConfig) -> list[_ResolvedTarget]:
+    if load.endpoints:
+        return [
+            _ResolvedTarget(
+                url=_expand_env(ep.url),
+                method=ep.method.upper(),
+                headers={k: _expand_env(str(v)) for k, v in ep.headers.items()},
+                body_bytes=_expand_env(ep.body).encode("utf-8") if ep.body is not None else None,
+                weight=ep.weight,
+                expected_statuses=(
+                    set(ep.expected_statuses) if ep.expected_statuses is not None else None
+                ),
+            )
+            for ep in load.endpoints
+        ]
+    return [
+        _ResolvedTarget(
+            url=_expand_env(load.url),
+            method=load.method.upper(),
+            headers={k: _expand_env(str(v)) for k, v in load.headers.items()},
+            body_bytes=_expand_env(load.body).encode("utf-8") if load.body is not None else None,
+            weight=1.0,
+            expected_statuses=(
+                set(load.expected_statuses) if load.expected_statuses is not None else None
+            ),
+        )
+    ]
+
+
 def _is_success_status(status_code: int, expected_statuses: set[int] | None) -> bool:
     if expected_statuses is not None:
         return status_code in expected_statuses
@@ -163,35 +212,38 @@ def _is_success_status(status_code: int, expected_statuses: set[int] | None) -> 
 async def _execute_load_phase(
     client: httpx.AsyncClient,
     *,
-    url: str,
-    method: str,
-    headers: dict[str, str],
-    body: str | None,
+    targets: list[_ResolvedTarget],
+    weights: list[float],
     concurrency: int,
     duration_seconds: float,
     record_metrics: bool,
-    expected_statuses: set[int] | None = None,
 ) -> tuple[list[float], int, float]:
     """Run concurrent HTTP requests for duration_seconds."""
     latencies_ms: list[float] = []
     failed_requests = 0
     stop_at = time.monotonic() + duration_seconds
     started_at = time.monotonic()
+    single_target = targets[0] if len(targets) == 1 else None
 
     async def worker() -> None:
         nonlocal failed_requests
         while time.monotonic() < stop_at:
+            target = (
+                single_target
+                if single_target is not None
+                else random.choices(targets, weights=weights, k=1)[0]
+            )
             t0 = time.perf_counter()
             try:
                 resp = await client.request(
-                    method=method,
-                    url=url,
-                    headers=headers or None,
-                    content=body.encode("utf-8") if body is not None else None,
+                    method=target.method,
+                    url=target.url,
+                    headers=target.headers or None,
+                    content=target.body_bytes,
                 )
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 if record_metrics:
-                    if _is_success_status(resp.status_code, expected_statuses):
+                    if _is_success_status(resp.status_code, target.expected_statuses):
                         latencies_ms.append(elapsed_ms)
                     else:
                         failed_requests += 1
@@ -204,47 +256,48 @@ async def _execute_load_phase(
     return latencies_ms, failed_requests, total_elapsed
 
 
-async def _run_async_load(config: PerfGuardConfig) -> tuple[list[float], int, float]:
+async def _run_async_load(
+    config: PerfGuardConfig,
+    targets: list[_ResolvedTarget],
+) -> list[tuple[list[float], int, float]]:
     load = config.load
-    expected_statuses = (
-        set(load.expected_statuses) if load.expected_statuses is not None else None
-    )
+    weights = [t.weight for t in targets]
     limits = httpx.Limits(
         max_connections=max(load.concurrency * 2, 100),
         max_keepalive_connections=max(load.concurrency, 20),
     )
     timeout = httpx.Timeout(load.request_timeout_seconds)
 
+    results: list[tuple[list[float], int, float]] = []
     async with httpx.AsyncClient(limits=limits, timeout=timeout) as client:
         if load.warmup_seconds > 0:
             await _execute_load_phase(
                 client,
-                url=load.url,
-                method=load.method,
-                headers=load.headers,
-                body=load.body,
+                targets=targets,
+                weights=weights,
                 concurrency=load.concurrency,
                 duration_seconds=load.warmup_seconds,
                 record_metrics=False,
-                expected_statuses=expected_statuses,
             )
 
-        return await _execute_load_phase(
-            client,
-            url=load.url,
-            method=load.method,
-            headers=load.headers,
-            body=load.body,
-            concurrency=load.concurrency,
-            duration_seconds=load.duration_seconds,
-            record_metrics=True,
-            expected_statuses=expected_statuses,
-        )
+        for _ in range(load.repeats):
+            results.append(
+                await _execute_load_phase(
+                    client,
+                    targets=targets,
+                    weights=weights,
+                    concurrency=load.concurrency,
+                    duration_seconds=load.duration_seconds,
+                    record_metrics=True,
+                )
+            )
+    return results
 
 
 def run_benchmark(config: PerfGuardConfig) -> RunReport:
     """Start service (if configured), execute load test, and return a RunReport."""
     validate_config(config)
+    targets = _resolve_targets(config.load)
     proc: subprocess.Popen | None = None
     sampler: _MemorySampler | None = None
     stderr_collector: _StderrCollector | None = None
@@ -268,7 +321,7 @@ def run_benchmark(config: PerfGuardConfig) -> RunReport:
             sampler = _MemorySampler(proc.pid)
             sampler.start()
 
-            health_url = config.service.healthcheck_url or config.load.url
+            health_url = config.service.healthcheck_url or targets[0].url
             _wait_for_healthcheck(
                 health_url,
                 config.service.startup_timeout_seconds,
@@ -276,7 +329,7 @@ def run_benchmark(config: PerfGuardConfig) -> RunReport:
                 stderr_collector=stderr_collector,
             )
 
-        latencies_ms, failed_requests, elapsed = asyncio.run(_run_async_load(config))
+        phase_results = asyncio.run(_run_async_load(config, targets))
     finally:
         if sampler is not None:
             peak_memory_mb = sampler.stop()
@@ -286,11 +339,20 @@ def run_benchmark(config: PerfGuardConfig) -> RunReport:
                 with contextlib.suppress(OSError):
                     proc.stderr.close()
 
-    return build_report(
-        target_url=config.load.url,
-        concurrency=config.load.concurrency,
-        elapsed_seconds=elapsed,
-        latencies_ms=latencies_ms,
-        failed_requests=failed_requests,
-        peak_memory_mb=peak_memory_mb,
+    target_label = (
+        targets[0].url
+        if len(targets) == 1
+        else f"{len(targets)} endpoints ({targets[0].url}, ...)"
     )
+    reports = [
+        build_report(
+            target_url=target_label,
+            concurrency=config.load.concurrency,
+            elapsed_seconds=elapsed,
+            latencies_ms=latencies_ms,
+            failed_requests=failed_requests,
+            peak_memory_mb=peak_memory_mb,
+        )
+        for latencies_ms, failed_requests, elapsed in phase_results
+    ]
+    return aggregate_reports(reports)

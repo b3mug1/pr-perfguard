@@ -11,7 +11,13 @@ from pathlib import Path
 import pytest
 
 from perfguard.cli import main
-from perfguard.config import LoadConfig, PerfGuardConfig, ServiceConfig, ThresholdConfig
+from perfguard.config import (
+    EndpointConfig,
+    LoadConfig,
+    PerfGuardConfig,
+    ServiceConfig,
+    ThresholdConfig,
+)
 from perfguard.metrics import load_report, save_report
 from perfguard.runner import run_benchmark
 
@@ -205,3 +211,71 @@ def test_runner_reports_stderr_on_premature_service_exit() -> None:
     )
     with pytest.raises(RuntimeError, match="boom on startup"):
         run_benchmark(cfg)
+
+
+def test_runner_multi_endpoint_with_env_and_repeats(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_paths: list[str] = []
+    seen_auth: list[str | None] = []
+
+    class _MultiHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen_paths.append(f"GET {self.path}")
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def do_POST(self) -> None:
+            seen_paths.append(f"POST {self.path}")
+            seen_auth.append(self.headers.get("Authorization"))
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            self.send_response(201)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    monkeypatch.setenv("TEST_PERF_TOKEN", "secret-123")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _MultiHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        cfg = PerfGuardConfig(
+            load=LoadConfig(
+                concurrency=2,
+                duration_seconds=0.25,
+                warmup_seconds=0.0,
+                repeats=2,
+                endpoints=[
+                    EndpointConfig(
+                        url=f"http://127.0.0.1:{port}/a",
+                        method="GET",
+                        weight=1.0,
+                    ),
+                    EndpointConfig(
+                        url=f"http://127.0.0.1:{port}/b",
+                        method="POST",
+                        headers={"Authorization": "Bearer ${TEST_PERF_TOKEN}"},
+                        body='{"ok":true}',
+                        weight=1.0,
+                        expected_statuses=[201],
+                    ),
+                ],
+            )
+        )
+        report = run_benchmark(cfg)
+        assert report.total_requests > 0
+        assert report.failed_requests == 0
+        assert "2 endpoints" in report.target_url
+        assert "GET /a" in seen_paths
+        assert "POST /b" in seen_paths
+        assert "Bearer secret-123" in seen_auth
+    finally:
+        server.shutdown()
+        server.server_close()

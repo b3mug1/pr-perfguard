@@ -9,6 +9,7 @@ import pytest
 from perfguard.config import ThresholdConfig
 from perfguard.metrics import (
     RunReport,
+    aggregate_reports,
     build_report,
     compare_reports,
     load_report,
@@ -89,3 +90,27 @@ def test_compare_reports_fails_on_p95_and_rps_regression() -> None:
     assert "p95 Latency" in failed_names
     assert "Throughput (RPS)" in failed_names
     assert "Error Rate" in failed_names
+
+
+def test_aggregate_reports_uses_median() -> None:
+    r1 = _sample_report(p95_ms=10.0, rps=100.0, total_requests=500)
+    r2 = _sample_report(p95_ms=12.0, rps=95.0, total_requests=475)
+    r3 = _sample_report(p95_ms=50.0, rps=60.0, total_requests=300)  # outlier
+    agg = aggregate_reports([r1, r2, r3])
+    assert agg.p95_ms == 12.0
+    assert agg.rps == 95.0
+    assert agg.total_requests == 475
+
+
+def test_compare_reports_respects_min_latency_delta_floor() -> None:
+    baseline = _sample_report(p95_ms=1.0, p99_ms=2.0)
+    # +30% relative increase, but only +0.3ms absolute (below 1.0ms floor)
+    noisy_current = _sample_report(p95_ms=1.3, p99_ms=2.6)
+    thresholds = ThresholdConfig(min_p95_delta_ms=1.0, min_p99_delta_ms=1.0)
+    res_pass = compare_reports(baseline, noisy_current, thresholds)
+    assert res_pass.passed is True
+
+    # +150% relative and +1.5ms absolute (exceeds both)
+    real_regression = _sample_report(p95_ms=2.5, p99_ms=2.6)
+    res_fail = compare_reports(baseline, real_regression, thresholds)
+    assert res_fail.passed is False

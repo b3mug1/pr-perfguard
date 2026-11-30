@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import statistics
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -135,6 +136,62 @@ def _pct_change(baseline: float, current: float) -> float:
     return ((current - baseline) / baseline) * 100.0
 
 
+def aggregate_reports(reports: list[RunReport]) -> RunReport:
+    """Aggregate multiple repeated benchmark runs using per-metric median."""
+    if not reports:
+        raise ValueError("Cannot aggregate empty report list")
+    if len(reports) == 1:
+        return reports[0]
+
+    mem_values = [r.peak_memory_mb for r in reports if r.peak_memory_mb is not None]
+    peak_mem = round(statistics.median(mem_values), 2) if mem_values else None
+    first = reports[0]
+
+    return RunReport(
+        target_url=first.target_url,
+        concurrency=first.concurrency,
+        duration_seconds=round(statistics.median(r.duration_seconds for r in reports), 3),
+        total_requests=round(statistics.median(r.total_requests for r in reports)),
+        failed_requests=round(statistics.median(r.failed_requests for r in reports)),
+        error_rate_pct=round(statistics.median(r.error_rate_pct for r in reports), 3),
+        rps=round(statistics.median(r.rps for r in reports), 2),
+        p50_ms=round(statistics.median(r.p50_ms for r in reports), 3),
+        p95_ms=round(statistics.median(r.p95_ms for r in reports), 3),
+        p99_ms=round(statistics.median(r.p99_ms for r in reports), 3),
+        min_ms=round(statistics.median(r.min_ms for r in reports), 3),
+        max_ms=round(statistics.median(r.max_ms for r in reports), 3),
+        mean_ms=round(statistics.median(r.mean_ms for r in reports), 3),
+        peak_memory_mb=peak_mem,
+        timestamp=reports[-1].timestamp,
+    )
+
+
+def _latency_delta(
+    name: str,
+    baseline_val: float,
+    current_val: float,
+    max_regression_pct: float,
+    min_delta_ms: float,
+) -> MetricDelta:
+    pct_delta = _pct_change(baseline_val, current_val)
+    abs_delta = current_val - baseline_val
+    passed = pct_delta <= max_regression_pct or (
+        min_delta_ms > 0 and abs_delta <= min_delta_ms
+    )
+    label = f"<= +{max_regression_pct:.1f}%"
+    if min_delta_ms > 0:
+        label = f"{label} (>{min_delta_ms:.1f}ms)"
+    return MetricDelta(
+        name=name,
+        unit="ms",
+        baseline=baseline_val,
+        current=current_val,
+        delta_pct=round(pct_delta, 2),
+        threshold_label=label,
+        passed=passed,
+    )
+
+
 def compare_reports(
     baseline: RunReport,
     current: RunReport,
@@ -156,29 +213,22 @@ def compare_reports(
         )
     )
 
-    p95_delta = _pct_change(baseline.p95_ms, current.p95_ms)
     deltas.append(
-        MetricDelta(
-            name="p95 Latency",
-            unit="ms",
-            baseline=baseline.p95_ms,
-            current=current.p95_ms,
-            delta_pct=round(p95_delta, 2),
-            threshold_label=f"<= +{thresholds.max_p95_regression_pct:.1f}%",
-            passed=p95_delta <= thresholds.max_p95_regression_pct,
+        _latency_delta(
+            "p95 Latency",
+            baseline.p95_ms,
+            current.p95_ms,
+            thresholds.max_p95_regression_pct,
+            thresholds.min_p95_delta_ms,
         )
     )
-
-    p99_delta = _pct_change(baseline.p99_ms, current.p99_ms)
     deltas.append(
-        MetricDelta(
-            name="p99 Latency",
-            unit="ms",
-            baseline=baseline.p99_ms,
-            current=current.p99_ms,
-            delta_pct=round(p99_delta, 2),
-            threshold_label=f"<= +{thresholds.max_p99_regression_pct:.1f}%",
-            passed=p99_delta <= thresholds.max_p99_regression_pct,
+        _latency_delta(
+            "p99 Latency",
+            baseline.p99_ms,
+            current.p99_ms,
+            thresholds.max_p99_regression_pct,
+            thresholds.min_p99_delta_ms,
         )
     )
 

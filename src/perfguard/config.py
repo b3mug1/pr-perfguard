@@ -20,6 +20,19 @@ class ServiceConfig:
 
 
 @dataclass(slots=True)
+class EndpointConfig:
+    """Single weighted HTTP endpoint in a multi-endpoint load scenario."""
+
+    url: str
+    method: str = "GET"
+    headers: dict[str, str] = field(default_factory=dict)
+    body: str | None = None
+    weight: float = 1.0
+    expected_statuses: list[int] | None = None
+    name: str | None = None
+
+
+@dataclass(slots=True)
 class LoadConfig:
     """HTTP load scenario parameters."""
 
@@ -32,6 +45,8 @@ class LoadConfig:
     warmup_seconds: float = 2.0
     request_timeout_seconds: float = 10.0
     expected_statuses: list[int] | None = None
+    endpoints: list[EndpointConfig] = field(default_factory=list)
+    repeats: int = 1
 
 
 @dataclass(slots=True)
@@ -43,6 +58,8 @@ class ThresholdConfig:
     max_rps_drop_pct: float = 10.0
     max_error_rate_pct: float = 1.0
     max_memory_growth_pct: float = 20.0
+    min_p95_delta_ms: float = 0.0
+    min_p99_delta_ms: float = 0.0
 
 
 @dataclass(slots=True)
@@ -68,17 +85,76 @@ def _merge_dataclass(cls: type[Any], raw: Any, section_name: str) -> Any:
     return cls(**raw)
 
 
+def _validate_target(
+    *,
+    url: str,
+    method: str,
+    headers: Any,
+    expected_statuses: list[int] | None,
+    prefix: str,
+) -> None:
+    if not url or not url.startswith(("http://", "https://")):
+        raise ValueError(f"{prefix}.url must start with http:// or https://")
+    if not method or not method.strip():
+        raise ValueError(f"{prefix}.method must be a non-empty HTTP method")
+    if not isinstance(headers, dict):
+        raise TypeError(f"{prefix}.headers must be a mapping")
+    if expected_statuses is not None:
+        if not isinstance(expected_statuses, list) or not expected_statuses:
+            raise ValueError(
+                f"{prefix}.expected_statuses must be a non-empty list of HTTP status codes"
+            )
+        for code in expected_statuses:
+            if isinstance(code, bool) or not isinstance(code, int) or not (100 <= code <= 599):
+                raise ValueError(
+                    f"Invalid HTTP status code in {prefix}.expected_statuses: {code!r}"
+                )
+
+
+def _parse_load_config(raw: Any) -> LoadConfig:
+    if raw is None:
+        return LoadConfig()
+    if not isinstance(raw, dict):
+        raise TypeError("Invalid 'load' section: expected mapping")
+
+    raw_copy = dict(raw)
+    raw_endpoints = raw_copy.pop("endpoints", None)
+    cfg = _merge_dataclass(LoadConfig, raw_copy, "load")
+    if raw_endpoints is not None:
+        if not isinstance(raw_endpoints, list):
+            raise TypeError("Invalid 'load.endpoints': expected list of endpoint mappings")
+        cfg.endpoints = [
+            _merge_dataclass(EndpointConfig, item, f"load.endpoints[{idx}]")
+            for idx, item in enumerate(raw_endpoints)
+        ]
+    return cfg
+
+
 def validate_config(cfg: PerfGuardConfig) -> None:
     """Validate configuration values and bounds."""
     if cfg.service.startup_timeout_seconds <= 0:
         raise ValueError("service.startup_timeout_seconds must be > 0")
 
-    if not cfg.load.url or not cfg.load.url.startswith(("http://", "https://")):
-        raise ValueError("load.url must start with http:// or https://")
-    if not cfg.load.method or not cfg.load.method.strip():
-        raise ValueError("load.method must be a non-empty HTTP method")
-    if not isinstance(cfg.load.headers, dict):
-        raise TypeError("load.headers must be a mapping")
+    if not cfg.load.endpoints:
+        _validate_target(
+            url=cfg.load.url,
+            method=cfg.load.method,
+            headers=cfg.load.headers,
+            expected_statuses=cfg.load.expected_statuses,
+            prefix="load",
+        )
+    else:
+        for idx, ep in enumerate(cfg.load.endpoints):
+            _validate_target(
+                url=ep.url,
+                method=ep.method,
+                headers=ep.headers,
+                expected_statuses=ep.expected_statuses,
+                prefix=f"load.endpoints[{idx}]",
+            )
+            if ep.weight <= 0:
+                raise ValueError(f"load.endpoints[{idx}].weight must be > 0")
+
     if cfg.load.concurrency < 1:
         raise ValueError("load.concurrency must be >= 1")
     if cfg.load.duration_seconds <= 0:
@@ -87,13 +163,8 @@ def validate_config(cfg: PerfGuardConfig) -> None:
         raise ValueError("load.warmup_seconds must be >= 0")
     if cfg.load.request_timeout_seconds <= 0:
         raise ValueError("load.request_timeout_seconds must be > 0")
-
-    if cfg.load.expected_statuses is not None:
-        if not isinstance(cfg.load.expected_statuses, list) or not cfg.load.expected_statuses:
-            raise ValueError("load.expected_statuses must be a non-empty list of HTTP status codes")
-        for code in cfg.load.expected_statuses:
-            if isinstance(code, bool) or not isinstance(code, int) or not (100 <= code <= 599):
-                raise ValueError(f"Invalid HTTP status code in load.expected_statuses: {code!r}")
+    if cfg.load.repeats < 1:
+        raise ValueError("load.repeats must be >= 1")
 
     thresholds = cfg.thresholds
     for name in (
@@ -102,6 +173,8 @@ def validate_config(cfg: PerfGuardConfig) -> None:
         "max_rps_drop_pct",
         "max_error_rate_pct",
         "max_memory_growth_pct",
+        "min_p95_delta_ms",
+        "min_p99_delta_ms",
     ):
         if getattr(thresholds, name) < 0:
             raise ValueError(f"thresholds.{name} must be >= 0")
@@ -131,7 +204,7 @@ def load_config(path: str | Path) -> PerfGuardConfig:
 
     cfg = PerfGuardConfig(
         service=_merge_dataclass(ServiceConfig, data.get("service"), "service"),
-        load=_merge_dataclass(LoadConfig, data.get("load"), "load"),
+        load=_parse_load_config(data.get("load")),
         thresholds=_merge_dataclass(ThresholdConfig, data.get("thresholds"), "thresholds"),
     )
     validate_config(cfg)
