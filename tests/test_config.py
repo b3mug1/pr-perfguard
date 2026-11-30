@@ -61,6 +61,7 @@ thresholds:
         ("load:\n  expected_statuses: []\n", "load.expected_statuses"),
         ("load:\n  expected_statuses: [true]\n", "Invalid HTTP status code"),
         ("load:\n  repeats: 0\n", "load.repeats"),
+        ("load:\n  target_rps: 0\n", "load.target_rps"),
         ("load:\n  endpoints:\n    - url: 'http://127.0.0.1:8000/a'\n      weight: 0\n", "weight"),
         (
             "load:\n  endpoints:\n    - url: 'http://127.0.0.1:8000/a'\n      bad_key: 1\n",

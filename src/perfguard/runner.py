@@ -209,6 +209,28 @@ def _is_success_status(status_code: int, expected_statuses: set[int] | None) -> 
     return 200 <= status_code < 400
 
 
+class _RateLimiter:
+    """Async slot pacer to enforce a target total request rate (RPS)."""
+
+    def __init__(self, target_rps: float) -> None:
+        self._interval = 1.0 / target_rps
+        self._lock = asyncio.Lock()
+        self._next_slot = time.monotonic()
+
+    async def acquire(self, stop_at: float) -> bool:
+        async with self._lock:
+            now = time.monotonic()
+            if self._next_slot <= now:
+                self._next_slot = now + self._interval
+                return now < stop_at
+            slot = self._next_slot
+            if slot >= stop_at:
+                return False
+            self._next_slot = slot + self._interval
+        await asyncio.sleep(slot - now)
+        return time.monotonic() < stop_at
+
+
 async def _execute_load_phase(
     client: httpx.AsyncClient,
     *,
@@ -217,6 +239,7 @@ async def _execute_load_phase(
     concurrency: int,
     duration_seconds: float,
     record_metrics: bool,
+    target_rps: float | None = None,
 ) -> tuple[list[float], int, float]:
     """Run concurrent HTTP requests for duration_seconds."""
     latencies_ms: list[float] = []
@@ -224,10 +247,13 @@ async def _execute_load_phase(
     stop_at = time.monotonic() + duration_seconds
     started_at = time.monotonic()
     single_target = targets[0] if len(targets) == 1 else None
+    limiter = _RateLimiter(target_rps) if target_rps is not None else None
 
     async def worker() -> None:
         nonlocal failed_requests
         while time.monotonic() < stop_at:
+            if limiter is not None and not await limiter.acquire(stop_at):
+                break
             target = (
                 single_target
                 if single_target is not None
@@ -278,6 +304,7 @@ async def _run_async_load(
                 concurrency=load.concurrency,
                 duration_seconds=load.warmup_seconds,
                 record_metrics=False,
+                target_rps=load.target_rps,
             )
 
         for _ in range(load.repeats):
@@ -289,6 +316,7 @@ async def _run_async_load(
                     concurrency=load.concurrency,
                     duration_seconds=load.duration_seconds,
                     record_metrics=True,
+                    target_rps=load.target_rps,
                 )
             )
     return results

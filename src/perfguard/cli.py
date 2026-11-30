@@ -45,6 +45,8 @@ def _build_config_from_args(args: argparse.Namespace) -> PerfGuardConfig:
         cfg.load.warmup_seconds = args.warmup
     if getattr(args, "repeats", None) is not None:
         cfg.load.repeats = args.repeats
+    if getattr(args, "target_rps", None) is not None:
+        cfg.load.target_rps = args.target_rps
     validate_config(cfg)
     return cfg
 
@@ -147,6 +149,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--duration", type=float, help="Load test duration in seconds")
         p.add_argument("--warmup", type=float, help="Warmup duration in seconds")
         p.add_argument("--repeats", type=int, help="Number of benchmark repeats (median aggregated)")
+        p.add_argument("--target-rps", type=float, help="Optional fixed total request rate (req/s)")
         p.add_argument("-o", "--out", help="Write JSON report to this path")
 
     p_run = sub.add_parser("run", help="Run a load test and output metrics.")

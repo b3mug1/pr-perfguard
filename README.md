@@ -26,6 +26,12 @@ PR-PerfGuard поднимает ваш сервис прямо в CI, прогр
 
 ## Установка и быстрый старт
 
+Из GitHub (без публикации в PyPI):
+```bash
+pip install git+https://github.com/b3mug1/pr-perfguard.git
+```
+
+Или локально для разработки:
 ```bash
 pip install -e ".[dev]"
 ```
@@ -59,6 +65,7 @@ perfguard compare baseline.json current.json
 
 - **Мульти-эндпоинтовые сценарии (`load.endpoints`)**: задавайте несколько маршрутов с весами (`weight`), разными HTTP-методами, заголовками, телом запроса и ожидаемыми статус-кодами (`expected_statuses`, по умолчанию `200..399`).
 - **Переменные окружения**: в `url`, `headers` и `body` поддерживается подстановка `${VAR_NAME}` из `os.environ`.
+- **Фиксированный RPS (`load.target_rps` / `--target-rps`)**: позволяет задать целевую интенсивность нагрузки (req/s) вместо максимального насыщения — удобно для точного сравнения latency между `main` и PR при одинаковом трафике.
 - **Защита от шума CI**:
   - `load.repeats` (или `--repeats N`) — прогоняет N замеров после прогрева и берёт медиану по каждой метрике.
   - `thresholds.min_p95_delta_ms` / `min_p99_delta_ms` — минимальный абсолютный порог прироста задержки в миллисекундах, чтобы микроскопические колебания не давали ложный `FAIL`.
@@ -87,7 +94,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install pr-perfguard
+      - run: pip install git+https://github.com/b3mug1/pr-perfguard.git
       - run: perfguard run --config perfguard.yml --out .perfguard/baseline.json
       - uses: actions/cache/save@v4
         with:

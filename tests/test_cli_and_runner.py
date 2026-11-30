@@ -279,3 +279,28 @@ def test_runner_multi_endpoint_with_env_and_repeats(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_runner_respects_target_rps() -> None:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _OkHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        cfg = PerfGuardConfig(
+            load=LoadConfig(
+                url=f"http://127.0.0.1:{port}/health",
+                concurrency=4,
+                duration_seconds=0.5,
+                warmup_seconds=0.0,
+                target_rps=20.0,
+            ),
+        )
+        report = run_benchmark(cfg)
+        # At 20 req/s over 0.5s we expect ~10 requests (well below saturation)
+        assert 5 <= report.total_requests <= 15
+        assert report.failed_requests == 0
+    finally:
+        server.shutdown()
+        server.server_close()

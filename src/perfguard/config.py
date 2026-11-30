@@ -47,6 +47,7 @@ class LoadConfig:
     expected_statuses: list[int] | None = None
     endpoints: list[EndpointConfig] = field(default_factory=list)
     repeats: int = 1
+    target_rps: float | None = None
 
 
 @dataclass(slots=True)
@@ -165,6 +166,8 @@ def validate_config(cfg: PerfGuardConfig) -> None:
         raise ValueError("load.request_timeout_seconds must be > 0")
     if cfg.load.repeats < 1:
         raise ValueError("load.repeats must be >= 1")
+    if cfg.load.target_rps is not None and cfg.load.target_rps <= 0:
+        raise ValueError("load.target_rps must be > 0")
 
     thresholds = cfg.thresholds
     for name in (
