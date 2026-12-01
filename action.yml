@@ -21,6 +21,14 @@ inputs:
     description: "Path to write Markdown diff report"
     required: false
     default: ".perfguard/report.md"
+  json-out:
+    description: "Path to write machine-readable comparison JSON"
+    required: false
+    default: ".perfguard/comparison.json"
+  on-missing-baseline:
+    description: "Behavior when baseline is missing: fail, skip, or inconclusive"
+    required: false
+    default: "fail"
   pr-number:
     description: "Pull Request number to post/update sticky comment"
     required: false
@@ -34,9 +42,15 @@ outputs:
   passed:
     description: "Whether the performance check passed ('true' or 'false')"
     value: ${{ steps.perfguard_run.outputs.passed }}
+  verdict:
+    description: "Structured verdict ('pass', 'fail', 'inconclusive', or 'error')"
+    value: ${{ steps.perfguard_run.outputs.verdict }}
   report-path:
-    description: "Path to the generated Markdown diff report"
+    description: "Path to the generated Markdown diff report (if created)"
     value: ${{ steps.perfguard_run.outputs.report-path }}
+  json-report-path:
+    description: "Path to the generated comparison JSON report (if created)"
+    value: ${{ steps.perfguard_run.outputs.json-report-path }}
 
 runs:
   using: "composite"
@@ -48,29 +62,75 @@ runs:
 
     - name: Install PR-PerfGuard
       shell: bash
-      run: pip install "${{ github.action_path }}"
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: pip install --no-input "$ACTION_PATH"
 
     - name: Run PR-PerfGuard Check
       id: perfguard_run
       shell: bash
+      env:
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_OUTPUT: ${{ inputs.output }}
+        INPUT_MARKDOWN_OUT: ${{ inputs.markdown-out }}
+        INPUT_JSON_OUT: ${{ inputs.json-out }}
+        INPUT_ON_MISSING_BASELINE: ${{ inputs.on-missing-baseline }}
+        INPUT_PR_NUMBER: ${{ inputs.pr-number }}
       run: |
+        case "$INPUT_ON_MISSING_BASELINE" in
+          fail|skip|inconclusive) ;;
+          *)
+            echo "::error::Invalid on-missing-baseline value: $INPUT_ON_MISSING_BASELINE (expected fail, skip, or inconclusive)"
+            exit 2
+            ;;
+        esac
+
         ARGS=(
-          --config "${{ inputs.config }}"
-          --baseline "${{ inputs.baseline }}"
-          --out "${{ inputs.output }}"
-          --markdown-out "${{ inputs.markdown-out }}"
+          --baseline "$INPUT_BASELINE"
+          --out "$INPUT_OUTPUT"
+          --markdown-out "$INPUT_MARKDOWN_OUT"
+          --json-out "$INPUT_JSON_OUT"
+          --on-missing-baseline "$INPUT_ON_MISSING_BASELINE"
         )
-        if [ -n "${{ inputs.pr-number }}" ]; then
-          ARGS+=(--pr-number "${{ inputs.pr-number }}")
+        if [ -n "$INPUT_CONFIG" ] && [ -f "$INPUT_CONFIG" ]; then
+          ARGS+=(--config "$INPUT_CONFIG")
         fi
+        if [ -n "$INPUT_PR_NUMBER" ]; then
+          if ! [[ "$INPUT_PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid pr-number: must be a positive integer"
+            exit 2
+          fi
+          ARGS+=(--pr-number "$INPUT_PR_NUMBER")
+        fi
+
         set +e
         perfguard check "${ARGS[@]}"
         EXIT_CODE=$?
         set -e
+
         if [ "$EXIT_CODE" -eq 0 ]; then
           echo "passed=true" >> "$GITHUB_OUTPUT"
+          echo "verdict=pass" >> "$GITHUB_OUTPUT"
+        elif [ "$EXIT_CODE" -eq 1 ]; then
+          echo "passed=false" >> "$GITHUB_OUTPUT"
+          echo "verdict=fail" >> "$GITHUB_OUTPUT"
+        elif [ "$EXIT_CODE" -eq 3 ]; then
+          echo "passed=false" >> "$GITHUB_OUTPUT"
+          echo "verdict=inconclusive" >> "$GITHUB_OUTPUT"
         else
           echo "passed=false" >> "$GITHUB_OUTPUT"
+          echo "verdict=error" >> "$GITHUB_OUTPUT"
         fi
-        echo "report-path=${{ inputs.markdown-out }}" >> "$GITHUB_OUTPUT"
+
+        if [ -f "$INPUT_MARKDOWN_OUT" ]; then
+          echo "report-path=$INPUT_MARKDOWN_OUT" >> "$GITHUB_OUTPUT"
+        else
+          echo "report-path=" >> "$GITHUB_OUTPUT"
+        fi
+        if [ -f "$INPUT_JSON_OUT" ]; then
+          echo "json-report-path=$INPUT_JSON_OUT" >> "$GITHUB_OUTPUT"
+        else
+          echo "json-report-path=" >> "$GITHUB_OUTPUT"
+        fi
         exit "$EXIT_CODE"
