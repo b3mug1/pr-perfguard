@@ -1,58 +1,45 @@
 # PR-PerfGuard
 
-**CLI и GitHub Action для автоматического регрессионного нагрузочного тестирования в Pull Requests.**
+**Lightweight Python CLI and GitHub Action for automated HTTP performance regression testing in Pull Requests.**
 
-PR-PerfGuard поднимает ваш сервис прямо в CI, прогревает его, прогоняет асинхронный нагрузочный сценарий (`RPS`, `p50 / p95 / p99` latency, `error rate`, `peak RSS memory`), сравнивает результаты с baseline-отчётом из `main` и публикует в PR наглядный Markdown-отчёт (sticky comment) со статусом **PASS / FAIL** по заданным порогам.
-
----
-
-## Пример отчёта в Pull Request
-
-> ## 🛡️ PR-PerfGuard Report — ❌ **REGRESSION DETECTED**
->
-> - **Target:** `http://127.0.0.1:8000/api/items`
-> - **Load:** `25` concurrent workers × `15.0s` (`18420` requests)
->
-> | Metric | Baseline (`main`) | PR | Delta | Threshold | Status |
-> | :--- | ---: | ---: | ---: | :--- | :---: |
-> | p50 Latency | 12.40 ms | 13.10 ms | +5.65% | `info` | ✅ |
-> | p95 Latency | 24.80 ms | 32.50 ms | +31.05% | `<= +15.0%` | ❌ |
-> | p99 Latency | 41.20 ms | 48.00 ms | +16.50% | `<= +25.0%` | ✅ |
-> | Throughput (RPS) | 1280.00 req/s | 1228.00 req/s | -4.06% | `drop <= 10.0%` | ✅ |
-> | Error Rate | 0.00% | 0.00% | +0.00 pp | `<= 1.0%` | ✅ |
-> | Peak RSS Memory | 84.50 MB | 88.20 MB | +4.38% | `<= +20.0%` | ✅ |
+PR-PerfGuard starts your Python backend service (or targets an already running URL), warms it up, runs an async HTTP benchmark (`closed_loop` or `open_loop`), classifies all request outcomes, compares service-level and endpoint-level metrics against a `main` baseline using robust statistics, and posts/updates a sticky Markdown report in your Pull Request.
 
 ---
 
-## Установка и быстрый старт
+## Installation
 
 ```bash
 pip install pr-perfguard
 ```
 
-Для локальной разработки:
+For local development:
+
 ```bash
 pip install -e ".[dev]"
 ```
 
-### 1. Создайте конфиг `perfguard.yml`
+Requires **Python 3.11+**.
+
+---
+
+## Quick Start
+
 ```bash
+# 1. Create starter perfguard.yml
 perfguard init
-```
 
-### 2. Снимите baseline (например, на ветке `main`)
-```bash
+# 2. Validate configuration
+perfguard validate --config perfguard.yml
+
+# 3. Capture a baseline report (e.g. on main)
 perfguard run --config perfguard.yml --out .perfguard/baseline.json
-```
 
-### 3. Проверьте изменения в PR
-```bash
+# 4. Run PR regression check against baseline
 perfguard check --config perfguard.yml --baseline .perfguard/baseline.json --out .perfguard/current.json
 ```
 
-Команда вернёт exit code `1`, если хотя бы одна метрика превысила допустимый порог регрессии.
+You can also run ad-hoc benchmarks without a config file:
 
-Также можно запускать без `perfguard.yml` — напрямую через флаги:
 ```bash
 perfguard run --url http://127.0.0.1:8000/health --concurrency 20 --duration 10 --repeats 3 --out baseline.json
 perfguard compare baseline.json current.json
@@ -60,21 +47,78 @@ perfguard compare baseline.json current.json
 
 ---
 
-## Продвинутая конфигурация (`perfguard.yml`)
+## CLI Reference & Exit Codes
 
-- **Мульти-эндпоинтовые сценарии (`load.endpoints`)**: задавайте несколько маршрутов с весами (`weight`), разными HTTP-методами, заголовками, телом запроса и ожидаемыми статус-кодами (`expected_statuses`, по умолчанию `200..399`).
-- **Переменные окружения**: в `url`, `headers` и `body` поддерживается подстановка `${VAR_NAME}` из `os.environ`.
-- **Фиксированный RPS (`load.target_rps` / `--target-rps`)**: позволяет задать целевую интенсивность нагрузки (req/s) вместо максимального насыщения — удобно для точного сравнения latency между `main` и PR при одинаковом трафике.
-- **Защита от шума CI**:
-  - `load.repeats` (или `--repeats N`) — прогоняет N замеров после прогрева и берёт медиану по каждой метрике.
-  - `thresholds.min_p95_delta_ms` / `min_p99_delta_ms` — минимальный абсолютный порог прироста задержки в миллисекундах, чтобы микроскопические колебания не давали ложный `FAIL`.
-- **Строгая валидация**: опечатки в ключах и неверные значения в `perfguard.yml` сразу приводят к понятной ошибке при старте.
+| Command | Description |
+| :--- | :--- |
+| `perfguard init` | Generate a starter `perfguard.yml` (`--path`, `--force`) |
+| `perfguard validate` | Strictly validate `perfguard.yml` schema and bounds |
+| `perfguard run` | Execute benchmark and save JSON report (`-o` / `--out`) |
+| `perfguard compare` | Compare two saved JSON reports (`--markdown-out`, `--json-out`, `--pr-number`) |
+| `perfguard check` | Run benchmark and compare against `--baseline` (`--on-missing-baseline`) |
+| `perfguard version` | Print version (`--json` for machine-readable output) |
 
-Полный пример смотрите в [examples/perfguard.yml](examples/perfguard.yml).
+### Exit Codes
+
+| Code | Verdict / Meaning |
+| :---: | :--- |
+| `0` | **PASS** (or `on_missing_baseline: skip`, or `init`/`run`/`validate`/`version` succeeded) |
+| `1` | **FAIL** — Regression exceeded threshold(s), or baseline missing with `on_missing_baseline: fail` |
+| `2` | **ERROR** — Invalid config, missing explicit `--config`, incompatible baseline, corrupted JSON, or runtime error |
+| `3` | **INCONCLUSIVE** — Insufficient samples, unstable measurements, or baseline missing with `on_missing_baseline: inconclusive` |
 
 ---
 
-## Использование как GitHub Action
+## Load Generation Models
+
+PR-PerfGuard supports two explicit load models (`load.load_model` or `--load-model`):
+
+- **`closed_loop`** (default when `target_rps` is not set):
+  `concurrency` workers issue the next request immediately after the previous request completes. Best for measuring maximum throughput and saturation latency.
+- **`open_loop`** (default when `target_rps` is set):
+  A dedicated scheduler emits request slots at a fixed `target_rps` arrival rate into a bounded queue (`load.max_queue_size`, default `max(concurrency * 4, 64)`) served by `concurrency` workers.
+  - Server slowdowns do **not** silently reduce the intended arrival rate.
+  - When the bounded queue fills (backpressure), excess scheduled requests are dropped and counted (`dropped_requests`).
+  - Scheduling delay (`actual_start - scheduled_at`) is tracked separately from actual HTTP response latency, and **coordinated-omission-corrected latency** (`actual_latency + scheduling_delay`) is reported separately (`corrected_latency`) without ever replacing directly measured latency.
+
+---
+
+## Request Classification & Endpoint Metrics
+
+Every request attempt is classified into one of:
+- `success` (matches `expected_statuses`, default `200..399`)
+- `http_4xx`
+- `http_5xx`
+- `unexpected_status`
+- `timeout`
+- `connection_error`
+
+Failed request latencies are **never** silently discarded: `success_latency` and `all_completed_latency` distributions are maintained separately.
+
+When `load.endpoints` is configured, each endpoint is tracked by its stable `endpoint_id` (`name` if provided, otherwise `METHOD url`). Regression thresholds are evaluated at **both** the aggregate service level and each individual endpoint so fast endpoints cannot hide slow ones.
+
+---
+
+## Statistical Methodology
+
+1. **Median Aggregation**: Across `load.repeats` runs, PR-PerfGuard aggregates metrics using the median.
+2. **MAD & Outlier Detection**: Variability is measured with normalized Median Absolute Deviation (`1.4826 * MAD / median * 100%`). Outliers across repeats are detected using Iglewicz & Hoaglin's modified Z-score (`|M_i| > outlier_mad_threshold`, default `3.5`).
+3. **Bootstrap Confidence Intervals**: When `>= 2` repeat samples are available, a deterministic bootstrap CI (`confidence_level`, default `0.95`; `bootstrap_iterations`, default `1000`) is computed for the percentage change in medians. If a point estimate exceeds a threshold across `>= 3` repeats but the CI includes `0%`, the verdict is **`INCONCLUSIVE`** rather than a false `FAIL`.
+4. **Minimum Samples & Stability**: If request count `< min_request_samples` (default `30`), repeat count `< min_repeats`, or repeat MAD-CV `> max_cv_mad_pct` (default `50%`), the comparison returns **`INCONCLUSIVE`**.
+
+---
+
+## Configuration Reference (`perfguard.yml`)
+
+- `service`: `command`, `healthcheck_url`, `startup_timeout_seconds` (`30`), `cwd`.
+- `load`: `url`, `method`, `headers`, `body`, `concurrency` (`10`), `duration_seconds` (`10`), `warmup_seconds` (`2`), `request_timeout_seconds` (`10`), `expected_statuses`, `repeats` (`1`), `target_rps`, `load_model` (`closed_loop` | `open_loop`), `max_queue_size`, `follow_redirects` (`false`), `endpoints`.
+- `thresholds`: `max_p95_regression_pct` (`15.0`), `max_p99_regression_pct` (`25.0`), `max_rps_drop_pct` (`10.0`), `max_error_rate_pct` (`1.0`), `max_memory_growth_pct` (`20.0`), `min_p95_delta_ms` (`0.0`), `min_p99_delta_ms` (`0.0`), `confidence_level` (`0.95`), `bootstrap_iterations` (`1000`), `min_request_samples` (`30`), `min_repeats` (`1`), `max_cv_mad_pct` (`50.0`), `outlier_mad_threshold` (`3.5`), `on_missing_baseline` (`fail` | `skip` | `inconclusive`).
+
+`${VAR_NAME}` environment variable expansion is supported in target `url`, `headers`, `body`, and `service` fields. Values from sensitive headers/variables are redacted from error messages.
+
+---
+
+## GitHub Actions Integration
 
 ```yaml
 name: Performance Guard
@@ -107,13 +151,11 @@ jobs:
       pull-requests: write
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/cache/restore@v4
         with:
           path: .perfguard/baseline.json
           key: perfguard-baseline-${{ github.event.pull_request.base.sha }}
           restore-keys: perfguard-baseline-
-
       - id: guard
         uses: b3mug1/pr-perfguard@v1
         env:
@@ -121,14 +163,30 @@ jobs:
         with:
           config: perfguard.yml
           baseline: .perfguard/baseline.json
+          on-missing-baseline: fail
           pr-number: ${{ github.event.pull_request.number }}
 ```
 
-Action также выставляет outputs `passed` (`"true"` / `"false"`) и `report-path` (путь к сгенерированному Markdown-отчёту).
+### Action Outputs
+- `passed`: `'true'` or `'false'`
+- `verdict`: `'pass'`, `'fail'`, `'inconclusive'`, or `'error'`
+- `report-path`: Path to the generated Markdown report (empty if not created)
+- `json-report-path`: Path to the generated comparison JSON (empty if not created)
+
+### Fork PRs & Permissions
+On fork Pull Requests, `GITHUB_TOKEN` is read-only. PR-PerfGuard catches `403` permission errors when posting/updating sticky comments and logs a warning instead of failing the benchmark check.
 
 ---
 
-## Разработка и тесты
+## Benchmark Limitations
+
+- Single-node async HTTP client (`httpx`); not intended as a distributed load generator.
+- Shared CI runners (GitHub-hosted) have inherent CPU/network jitter; use `repeats >= 3` and `min_p95_delta_ms` / `min_p99_delta_ms` for reliable signal.
+- `open_loop` scheduling accuracy at very high RPS (>2,000 req/s) is bounded by Python `asyncio` event-loop timer resolution.
+
+---
+
+## Development
 
 ```bash
 ruff check src tests
