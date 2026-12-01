@@ -106,8 +106,6 @@ def test_cli_init_and_compare_exit_codes(tmp_path: Path) -> None:
         rc = main(
             [
                 "run",
-                "--config",
-                str(tmp_path / "nonexistent.yml"),
                 "--url",
                 f"http://127.0.0.1:{port}/health",
                 "--concurrency",
